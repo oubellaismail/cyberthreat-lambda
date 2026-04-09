@@ -1,0 +1,325 @@
+version: "3.8"
+
+# ── YAML anchors ───────────────────────────────────────────────────────────────
+# Shared hadoop datanode config — only container_name and volume differ per worker
+x-hadoop-worker: &hadoop-worker
+  image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+  restart: unless-stopped
+  networks:
+    - cybersec-net
+  env_file:
+    - .env
+  environment:
+    SERVICE_PRECONDITION: "hadoop-master:9870"
+    CORE_CONF_fs_defaultFS: "${HDFS_DEFAULT_FS}"
+    HDFS_CONF_dfs_replication: "${HDFS_REPLICATION}"
+    HDFS_CONF_dfs_permissions_enabled: "false"
+  depends_on:
+    hadoop-master:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sf http://localhost:9864/ || exit 1"]
+    interval: 30s
+    timeout: 10s
+    retries: 5
+    start_period: 60s
+
+# Spark security/encryption settings (disabled for dev) — same on master and worker
+x-spark-security: &spark-security
+  SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+  SPARK_RPC_ENCRYPTION_ENABLED: "no"
+  SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+  SPARK_SSL_ENABLED: "no"
+
+networks:
+  cybersec-net:
+    driver: bridge
+
+volumes:
+  namenode-data:
+  datanode1-data:
+  datanode2-data:
+  cassandra-data:
+  hbase-data:
+
+services:
+
+  # ── Messaging ────────────────────────────────────────────────────────────────
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:${CONFLUENT_VERSION}
+    container_name: zookeeper
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    env_file:
+      - .env
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      # ruok/imok is the standard ZK four-letter liveness probe
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep -q imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  kafka:
+    image: confluentinc/cp-kafka:${CONFLUENT_VERSION}
+    container_name: kafka
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_KAFKA}:9092"
+    env_file:
+      - .env
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168
+    healthcheck:
+      # TCP check is lighter than spawning a full admin client every 15s
+      test: ["CMD-SHELL", "nc -z localhost 9092"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:${CONFLUENT_VERSION}
+    container_name: kafka-init
+    restart: "no"
+    networks:
+      - cybersec-net
+    env_file:
+      - .env
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - |
+        kafka-topics --create \
+          --bootstrap-server ${KAFKA_BOOTSTRAP_SERVER} \
+          --topic ${KAFKA_TOPIC} \
+          --partitions ${KAFKA_PARTITIONS} \
+          --replication-factor ${KAFKA_REPLICATION_FACTOR} \
+          --if-not-exists
+        echo "Topic '${KAFKA_TOPIC}' ready."
+
+  # ── Hadoop ───────────────────────────────────────────────────────────────────
+
+  hadoop-master:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: hadoop-master
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_HDFS_UI}:9870"
+      - "${PORT_YARN_UI}:8088"
+      - "${PORT_HADOOP_RPC}:9000"
+    volumes:
+      - namenode-data:/hadoop/dfs/name
+      - ./data:/data/input:ro
+    env_file:
+      - .env
+    environment:
+      CLUSTER_NAME: cybersecurity-cluster
+      CORE_CONF_fs_defaultFS: "${HDFS_DEFAULT_FS}"
+      # DEV ONLY: static user and disabled permissions simplify local development
+      CORE_CONF_hadoop_http_staticuser_user: root
+      HDFS_CONF_dfs_replication: "${HDFS_REPLICATION}"
+      HDFS_CONF_dfs_permissions_enabled: "false"
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+    healthcheck:
+      # Web UI liveness is lighter than a full dfsadmin RPC report
+      test: ["CMD-SHELL", "curl -sf http://localhost:9870/ || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  hadoop-worker1:
+    <<: *hadoop-worker
+    container_name: hadoop-worker1
+    volumes:
+      - datanode1-data:/hadoop/dfs/data
+
+  hadoop-worker2:
+    <<: *hadoop-worker
+    container_name: hadoop-worker2
+    volumes:
+      - datanode2-data:/hadoop/dfs/data
+
+  # ── Storage ──────────────────────────────────────────────────────────────────
+
+  hbase:
+    image: dajobe/hbase:2.1.0
+    container_name: hbase
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_HBASE_MASTER}:16000"
+      - "${PORT_HBASE_MASTER_UI}:16010"
+      - "${PORT_HBASE_RS}:16020"
+      - "${PORT_HBASE_RS_UI}:16030"
+    volumes:
+      - hbase-data:/data
+    env_file:
+      - .env
+    healthcheck:
+      # HBase Master web UI liveness — lighter than spawning a full JVM shell
+      test: ["CMD-SHELL", "curl -sf http://localhost:16010/master-status || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  cassandra:
+    image: cassandra:4.1.4
+    container_name: cassandra
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_CASSANDRA}:9042"
+    volumes:
+      - cassandra-data:/var/lib/cassandra
+    env_file:
+      - .env
+    environment:
+      CASSANDRA_CLUSTER_NAME: cybersecurity-cluster
+      CASSANDRA_DC: dc1
+      CASSANDRA_RACK: rack1
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE keyspaces;'"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 60s
+
+  # ── Spark ────────────────────────────────────────────────────────────────────
+
+  spark-master:
+    image: bitnami/spark:${SPARK_VERSION}
+    container_name: spark-master
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_SPARK_UI}:8080"
+      - "${PORT_SPARK_RPC}:7077"
+    env_file:
+      - .env
+    environment:
+      <<: *spark-security
+      SPARK_MODE: master
+      SPARK_MASTER_WEBUI_PORT: 8080
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  spark-worker:
+    image: bitnami/spark:${SPARK_VERSION}
+    container_name: spark-worker
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    env_file:
+      - .env
+    environment:
+      <<: *spark-security
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: "${SPARK_MASTER_URL}"
+      SPARK_WORKER_MEMORY: "${SPARK_WORKER_MEMORY}"
+      SPARK_WORKER_CORES: "${SPARK_WORKER_CORES}"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  # ── Serving ──────────────────────────────────────────────────────────────────
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: api
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_API}:5000"
+    env_file:
+      - .env
+    environment:
+      CASSANDRA_HOST: "${CASSANDRA_HOST}"
+      CASSANDRA_PORT: "${CASSANDRA_PORT}"
+      HBASE_HOST: "${HBASE_HOST}"
+      HBASE_PORT: "${HBASE_PORT}"
+    depends_on:
+      cassandra:
+        condition: service_started
+      hbase:
+        condition: service_started
+
+  dashboard:
+    image: nginx:1.25-alpine
+    container_name: dashboard
+    restart: unless-stopped
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_DASHBOARD}:80"
+
+  # ── Bonus (start with: docker compose --profile bonus up -d) ─────────────────
+
+  grafana:
+    image: grafana/grafana:10.3.1
+    container_name: grafana
+    restart: unless-stopped
+    profiles:
+      - bonus
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_GRAFANA}:3000"
+    env_file:
+      - .env
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD}"
+
+  influxdb:
+    image: influxdb:2.7
+    container_name: influxdb
+    restart: unless-stopped
+    profiles:
+      - bonus
+    networks:
+      - cybersec-net
+    ports:
+      - "${PORT_INFLUXDB}:8086"
+    env_file:
+      - .env
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: "${INFLUXDB_ADMIN_PASSWORD}"
+      DOCKER_INFLUXDB_INIT_ORG: cybersecurity
+      DOCKER_INFLUXDB_INIT_BUCKET: threats
