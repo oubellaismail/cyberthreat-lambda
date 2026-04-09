@@ -1,0 +1,23 @@
+# Dataset (large file, not committed)
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Docker
+.env
+.env.local
+
+# Claude Code
+CLAUDE.md
+.claude/
