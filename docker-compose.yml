@@ -223,6 +223,9 @@ services:
     ports:
       - "${PORT_SPARK_UI}:8080"
       - "${PORT_SPARK_RPC}:7077"
+    volumes:
+      - ./batch:/app/batch:ro
+      - ./common:/app/common:ro
     env_file:
       - .env
     environment:
@@ -242,6 +245,9 @@ services:
     restart: unless-stopped
     networks:
       - cybersec-net
+    volumes:
+      - ./batch:/app/batch:ro
+      - ./common:/app/common:ro
     env_file:
       - .env
     environment:
