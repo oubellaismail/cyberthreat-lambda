@@ -25,6 +25,32 @@ All services defined in a single `docker-compose.yml` at the project root.
 
 ---
 
+## Dataset Schema — Canonical Reference
+
+**File**: `cybersecurity_threat_detection_logs.csv` (Kaggle: aryan208/cybersecurity-threat-detection-logs)
+**Rows**: ~6,000,000 | **Location at runtime**: HDFS `/data/cybersecurity/logs/year=2024/month=01/day=01/`
+
+| Column | Type | Example | Notes |
+|---|---|---|---|
+| `timestamp` | string (ISO 8601) | `2024-05-01T00:00:00` | Parse with `to_timestamp()` in Spark |
+| `source_ip` | string | `192.168.1.125` | Row key for `ip_reputation` HBase table |
+| `dest_ip` | string | `192.168.1.124` | Destination address |
+| `protocol` | string | `TCP`, `UDP`, `HTTP`, `HTTPS`, `ICMP`, `SSH`, `FTP` | No `dest_port` column exists — port-scan detection skipped |
+| `action` | string | `blocked`, `allowed` | Firewall action |
+| `threat_label` | string | `benign`, `suspicious`, `malicious` | Target label for all jobs and ML bonus |
+| `log_type` | string | `firewall`, `application` | Log source type |
+| `bytes_transferred` | integer | `10889` | No nulls; cast to `long` for aggregations |
+| `user_agent` | string | `Nmap Scripting Engine`, `Mozilla/5.0 ...` | Useful for signature detection (Phase 2) |
+| `request_path` | string | `/login?UNION SELECT`, `/<script>` | Contains SQLi/XSS patterns for attack_patterns job |
+
+**Known Constraints** (verified against actual file):
+- **No `dest_port` column** — port-scan detection (`detect_port_scanners`) is skipped at runtime with a warning; unit tests still pass using injected test data
+- **No nulls** in `timestamp`, `request_path`, `bytes_transferred`
+- `threat_label` has exactly 3 values: `benign` (~90%), `suspicious` (~7%), `malicious` (~3%)
+- Attack patterns (`UNION SELECT`, `<script>`) appear in `request_path` starting around row 780
+
+---
+
 ## How to Use This Plan
 
 Each phase below maps to a **speckit feature**. For every phase, follow this workflow in order:
